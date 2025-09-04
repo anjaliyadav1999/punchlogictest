@@ -13,113 +13,131 @@ import java.time.LocalDateTime;
 import java.time.format.DateTimeFormatter;
 import java.util.*;
 
-/**
- * Reads PunchLogicTest.jsonc and prints per-employee totals:
- * Regular Hours (≤40), Overtime (40–48), Doubletime (>48), Wage Total, Benefits Total.
- * - OT multiplier = 1.5x wages
- * - DT multiplier = 2.0x wages
- * - Benefits paid flat per hour (no multipliers)
- *
- * Run:
- *   mvn exec:java                     # defaults to ./PunchLogicTest.jsonc
- *   mvn exec:java -Dexec.args="path/to/PunchLogicTest.jsonc"
- */
 public class PunchLogicTest {
+
     @JsonIgnoreProperties(ignoreUnknown = true)
     public static class Root {
         public List<JobMeta> jobMeta;
         public List<EmployeeData> employeeData;
     }
-
     @JsonIgnoreProperties(ignoreUnknown = true)
     public static class JobMeta {
         public String job;
         public double rate;
         public double benefitsRate;
     }
-
     @JsonIgnoreProperties(ignoreUnknown = true)
     public static class EmployeeData {
         public String employee;
         public List<TimePunch> timePunch;
     }
-
     @JsonIgnoreProperties(ignoreUnknown = true)
     public static class TimePunch {
         public String job;
-        public String start; // "yyyy-MM-dd HH:mm:ss"
-        public String end;   // "yyyy-MM-dd HH:mm:ss"
+        public String start;
+        public String end;
     }
     private static final DateTimeFormatter TS = DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss");
+    private static final BigDecimal SECONDS_PER_HOUR = new BigDecimal("3600");
+    private static final int INTERNAL_SCALE = 12; // high internal precision
+    private static final int OUT_SCALE = 4;       // required output precision
 
-    private static BigDecimal money(double d) {
-        return new BigDecimal(Double.toString(d)).setScale(2, RoundingMode.HALF_UP);
-    }
-    static double[] allocate(double punchHours, double cumulativeBefore) {
-        double remaining = punchHours;
+    private static BigDecimal bd(double d) { return new BigDecimal(Double.toString(d)); }
+    static long[] allocateSeconds(long punchSecs, long cumulativeBeforeSecs) {
+        if (punchSecs <= 0) return new long[]{0,0,0};
+        long remaining = punchSecs;
 
-        double regCap = Math.max(0.0, 40.0 - cumulativeBefore);
-        double reg = Math.max(0.0, Math.min(regCap, remaining));
+        long regCap = Math.max(0L, 40L * 3600L - cumulativeBeforeSecs);
+        long reg = Math.min(regCap, remaining);
         remaining -= reg;
 
-        double otBase = Math.max(cumulativeBefore, 40.0);
-        double otCap = Math.max(0.0, 48.0 - otBase);
-        double ot = Math.max(0.0, Math.min(otCap, remaining));
+        long afterReg = Math.max(cumulativeBeforeSecs, 40L * 3600L);
+        long otCap = Math.max(0L, 48L * 3600L - afterReg);
+        long ot = Math.min(otCap, remaining);
         remaining -= ot;
 
-        double dt = Math.max(0.0, remaining);
-        return new double[]{reg, ot, dt};
+        long dt = Math.max(0L, remaining);
+        return new long[]{reg, ot, dt};
     }
+    static double[] allocate(double punchHours, double cumulativeBefore) {
+        long punchSecs = Math.round(punchHours * 3600.0);
+        long cumulativeSecs = Math.round(cumulativeBefore * 3600.0);
+        long[] s = allocateSeconds(punchSecs, cumulativeSecs);
+        return new double[]{ s[0] / 3600.0, s[1] / 3600.0, s[2] / 3600.0 };
+    }
+
     public static void main(String[] args) throws Exception {
-        // If no arg given, default to ./PunchLogicTest.jsonc in project root
         String inputPath = (args.length > 0) ? args[0] : "PunchLogicTest.jsonc";
 
         ObjectMapper om = new ObjectMapper()
-                .configure(SerializationFeature.INDENT_OUTPUT, true)
-                .configure(JsonParser.Feature.ALLOW_COMMENTS, true); 
+                .configure(SerializationFeature.INDENT_OUTPUT, true)     // pretty JSON
+                .configure(JsonParser.Feature.ALLOW_COMMENTS, true)       // JSONC
+                .configure(SerializationFeature.WRITE_BIGDECIMAL_AS_PLAIN, true);
 
         Root root = om.readValue(Paths.get(inputPath).toFile(), Root.class);
 
-        Map<String, JobMeta> jobMeta = new HashMap<>();
-        for (JobMeta jm : root.jobMeta) jobMeta.put(jm.job, jm);
+        Map<String, JobMeta> jobMap = new HashMap<>();
+        for (JobMeta jm : root.jobMeta) jobMap.put(jm.job, jm);
+        Map<String, Map<String, String>> out = new LinkedHashMap<>();
 
-        System.out.println("Employee,Regular Hours,Overtime Hours,Doubletime Hours,Wage Total,Benefits Total");
         for (EmployeeData emp : root.employeeData) {
             List<TimePunch> punches = new ArrayList<>(emp.timePunch);
             punches.sort(Comparator.comparing(p -> LocalDateTime.parse(p.start, TS)));
 
-            double cumulative = 0.0;
-            double reg = 0.0, ot = 0.0, dt = 0.0;
-            BigDecimal wage = money(0), benefits = money(0);
+            long cumulativeSecs = 0L;
+
+            BigDecimal regH = BigDecimal.ZERO;
+            BigDecimal otH  = BigDecimal.ZERO;
+            BigDecimal dtH  = BigDecimal.ZERO;
+
+            BigDecimal wage = BigDecimal.ZERO;
+            BigDecimal benefits = BigDecimal.ZERO;
 
             for (TimePunch p : punches) {
-                JobMeta jm = jobMeta.get(p.job);
-                if (jm == null) continue;
+                JobMeta jm = jobMap.get(p.job);
+                if (jm == null) continue; // unknown job -> skip
 
                 LocalDateTime s = LocalDateTime.parse(p.start, TS);
                 LocalDateTime e = LocalDateTime.parse(p.end, TS);
                 long secs = Duration.between(s, e).getSeconds();
                 if (secs <= 0) continue;
 
-                double hours = secs / 3600.0;
+                long[] parts = allocateSeconds(secs, cumulativeSecs);
+                long rS = parts[0], oS = parts[1], dS = parts[2];
 
-                double[] parts = allocate(hours, cumulative);
-                double r = parts[0], o = parts[1], d = parts[2];
+                BigDecimal rH = new BigDecimal(rS).divide(SECONDS_PER_HOUR, INTERNAL_SCALE, RoundingMode.HALF_UP);
+                BigDecimal oH = new BigDecimal(oS).divide(SECONDS_PER_HOUR, INTERNAL_SCALE, RoundingMode.HALF_UP);
+                BigDecimal dH = new BigDecimal(dS).divide(SECONDS_PER_HOUR, INTERNAL_SCALE, RoundingMode.HALF_UP);
 
-                BigDecimal w = money(r * jm.rate + o * jm.rate * 1.5 + d * jm.rate * 2.0);
-                BigDecimal b = money((r + o + d) * jm.benefitsRate);
+                regH = regH.add(rH);
+                otH  = otH.add(oH);
+                dtH  = dtH.add(dH);
 
-                reg += r; ot += o; dt += d;
-                wage = wage.add(w);
-                benefits = benefits.add(b);
-                cumulative += (r + o + d);
+                BigDecimal rate = bd(jm.rate);
+                BigDecimal ben  = bd(jm.benefitsRate);
+
+                wage = wage.add(rH.multiply(rate));
+                wage = wage.add(oH.multiply(rate).multiply(new BigDecimal("1.5")));
+                wage = wage.add(dH.multiply(rate).multiply(new BigDecimal("2.0")));
+
+                benefits = benefits.add(rH.add(oH).add(dH).multiply(ben));
+
+                cumulativeSecs += rS + oS + dS;
             }
-            reg = Math.round(reg * 100.0) / 100.0;
-            ot  = Math.round(ot  * 100.0) / 100.0;
-            dt  = Math.round(dt  * 100.0) / 100.0;
 
-            System.out.printf(Locale.US, "%s,%.2f,%.2f,%.2f,$%.2f,$%.2f%n",
-                    emp.employee, reg, ot, dt, wage.doubleValue(), benefits.doubleValue());
+            // Round ONCE at the end to 4 decimals (no symbols)
+            Map<String, String> rec = new LinkedHashMap<>();
+            rec.put("employee",   emp.employee);
+            rec.put("regular",    regH.setScale(OUT_SCALE, RoundingMode.HALF_UP).toPlainString());
+            rec.put("overtime",   otH .setScale(OUT_SCALE, RoundingMode.HALF_UP).toPlainString());
+            rec.put("doubletime", dtH .setScale(OUT_SCALE, RoundingMode.HALF_UP).toPlainString());
+            rec.put("wageTotal",  wage.setScale(OUT_SCALE, RoundingMode.HALF_UP).toPlainString());
+            rec.put("benefitTotal", benefits.setScale(OUT_SCALE, RoundingMode.HALF_UP).toPlainString());
+
+            out.put(emp.employee, rec);
         }
+
+        // Print JSON to stdout
+        System.out.println(om.writeValueAsString(out));
     }
 }
